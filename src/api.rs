@@ -14,7 +14,7 @@ use crate::models::*;
 use crate::importer::*;
 use crate::enricher::EnricherManager;
 
-pub const APP_VERSION: &str = "0.12";
+pub const APP_VERSION: &str = "0.13";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/prolin99/librust/releases";
 const GITHUB_LATEST_RELEASE_API: &str = "https://api.github.com/repos/prolin99/librust/releases/latest";
 const GITHUB_RELEASES_LIST_API: &str = "https://api.github.com/repos/prolin99/librust/releases?per_page=1";
@@ -117,6 +117,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/stats/range", get(get_stats_range))
         .route("/api/settings", get(get_system_settings).post(save_system_settings))
         .route("/api/system/import-legacy", post(trigger_legacy_import))
+        .route("/api/system/legacy/dir", get(handle_get_legacy_dir))
+        .route("/api/system/legacy/inspect", post(handle_inspect_legacy_dir))
+        .route("/api/system/legacy/pick-dir", post(handle_pick_legacy_dir))
         .route("/api/system/shutdown", post(handle_system_shutdown))
         .route("/api/system/ping", get(handle_system_ping))
         .route("/api/system/check-update", get(handle_check_update))
@@ -555,18 +558,251 @@ async fn get_stats_range(
 pub struct LegacyImportRequest {
     #[serde(default)]
     pub clear_existing: bool,
+    #[serde(default)]
+    pub source_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct LegacyDirRequest {
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LegacyDirInspectResult {
+    pub selected_dir: String,
+    pub resolved_dir: Option<String>,
+    pub found_files: Vec<String>,
+    pub valid: bool,
+    pub message: String,
+}
+
+fn inspect_legacy_dir_path(path: &std::path::Path) -> LegacyDirInspectResult {
+    let selected_str = path.to_string_lossy().to_string();
+    match resolve_legacy_dbf_dir(path) {
+        Ok((resolved, files)) => {
+            let resolved_str = resolved.to_string_lossy().to_string();
+            let sub_hint = if resolved != path {
+                format!("（已自動偵測到子目錄 {}）", resolved_str)
+            } else {
+                String::new()
+            };
+            let msg = format!(
+                "已偵測到 {} 個舊版 DBF 檔案：{}{}",
+                files.len(),
+                files.join("、"),
+                sub_hint
+            );
+            LegacyDirInspectResult {
+                selected_dir: selected_str,
+                resolved_dir: Some(resolved_str),
+                found_files: files,
+                valid: true,
+                message: msg,
+            }
+        }
+        Err(err_msg) => LegacyDirInspectResult {
+            selected_dir: selected_str,
+            resolved_dir: None,
+            found_files: Vec::new(),
+            valid: false,
+            message: err_msg,
+        },
+    }
+}
+
+async fn handle_get_legacy_dir(
+    State(state): State<AppState>,
+) -> Json<ApiResponse<LegacyDirInspectResult>> {
+    let saved = get_setting(&state.db, "legacy_import_dir", "");
+    let saved_trimmed = saved.trim();
+    if !saved_trimmed.is_empty() {
+        let info = inspect_legacy_dir_path(std::path::Path::new(saved_trimmed));
+        return Json(ApiResponse::ok("已讀取上次選擇的舊系統目錄", info));
+    }
+
+    if state.data_dir.exists() {
+        let info = inspect_legacy_dir_path(&state.data_dir);
+        return Json(ApiResponse::ok("已偵測到預設 data 目錄", info));
+    }
+
+    Json(ApiResponse::ok(
+        "尚未選擇舊系統目錄",
+        LegacyDirInspectResult {
+            selected_dir: String::new(),
+            resolved_dir: None,
+            found_files: Vec::new(),
+            valid: false,
+            message: "尚未選擇舊系統目錄，請點擊「選擇舊系統目錄」或手動輸入完整路徑。".to_string(),
+        },
+    ))
+}
+
+async fn handle_inspect_legacy_dir(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<LegacyDirRequest>,
+) -> Json<ApiResponse<LegacyDirInspectResult>> {
+    if !require_admin_session(&state, &headers) {
+        return Json(ApiResponse::err("請先登入管理員帳號！"));
+    }
+    let dir_str = payload.dir.unwrap_or_default().trim().to_string();
+    if dir_str.is_empty() {
+        return Json(ApiResponse::err("請輸入或選擇舊系統目錄路徑。"));
+    }
+    let info = inspect_legacy_dir_path(std::path::Path::new(&dir_str));
+    if info.valid {
+        let _ = save_setting(&state.db, "legacy_import_dir", &dir_str);
+    }
+    let msg = info.message.clone();
+    Json(ApiResponse::ok(msg, info))
+}
+
+async fn open_native_folder_dialog(
+    description: &str,
+    initial_dir: String,
+    show_new_folder_button: bool,
+) -> std::result::Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        let desc_escaped = description.replace('\'', "''");
+        let dir_escaped = initial_dir.replace('\'', "''");
+        let show_new_str = if show_new_folder_button { "$true" } else { "$false" };
+        let res = tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let script = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 Add-Type -AssemblyName System.Windows.Forms; \
+                 Add-Type -AssemblyName System.Drawing; \
+                 $owner = New-Object System.Windows.Forms.Form; \
+                 $owner.TopMost = $true; \
+                 $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen; \
+                 $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None; \
+                 $owner.ShowInTaskbar = $false; \
+                 $owner.Opacity = 0; \
+                 $owner.Size = New-Object System.Drawing.Size(1, 1); \
+                 $owner.Show(); \
+                 $owner.BringToFront(); \
+                 $owner.Activate(); \
+                 $f = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                 $f.Description = '{0}'; \
+                 if ('{1}' -ne '' -and (Test-Path '{1}')) {{ $f.SelectedPath = '{1}'; }}; \
+                 $f.ShowNewFolderButton = {2}; \
+                 $res = $f.ShowDialog($owner); \
+                 $owner.Close(); \
+                 $owner.Dispose(); \
+                 if ($res -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $f.SelectedPath }}",
+                desc_escaped, dir_escaped, show_new_str
+            );
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        })
+        .await;
+
+        match res {
+            Ok(Ok(output)) if output.status.success() => {
+                let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if picked.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(picked))
+                }
+            }
+            _ => Err("無法開啟系統資料夾選擇視窗，請手動輸入完整目錄路徑。".to_string()),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (description, initial_dir, show_new_folder_button);
+        Err("此平台不支援原生資料夾選擇視窗，請直接輸入路徑。".to_string())
+    }
+}
+
+async fn handle_pick_legacy_dir(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    payload: Option<Json<LegacyDirRequest>>,
+) -> Json<ApiResponse<Option<LegacyDirInspectResult>>> {
+    if !require_admin_session(&state, &headers) {
+        return Json(ApiResponse::err("請先登入管理員帳號！"));
+    }
+
+    let initial_dir = payload
+        .and_then(|Json(p)| p.dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let saved = get_setting(&state.db, "legacy_import_dir", "");
+            let trimmed = saved.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        })
+        .unwrap_or_else(|| {
+            if state.data_dir.exists() {
+                state.data_dir.to_string_lossy().to_string()
+            } else {
+                state
+                    .data_dir
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            }
+        });
+
+    match open_native_folder_dialog(
+        "請選擇舊版圖書系統目錄（或含 DBF 檔案的資料夾）",
+        initial_dir,
+        false,
+    )
+    .await
+    {
+        Ok(None) => Json(ApiResponse::ok("已取消選擇資料夾", None)),
+        Ok(Some(picked)) => {
+            let info = inspect_legacy_dir_path(std::path::Path::new(&picked));
+            if info.valid {
+                let _ = save_setting(&state.db, "legacy_import_dir", &picked);
+            }
+            let msg = info.message.clone();
+            Json(ApiResponse::ok(msg, Some(info)))
+        }
+        Err(e) => Json(ApiResponse::err(e)),
+    }
 }
 
 async fn trigger_legacy_import(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     payload: Option<Json<LegacyImportRequest>>,
 ) -> Json<ApiResponse<String>> {
-    let clear_existing = payload.map(|Json(p)| p.clear_existing).unwrap_or(false);
+    if !require_admin_session(&state, &headers) {
+        return Json(ApiResponse::err("請先登入管理員帳號！"));
+    }
+
+    let req = payload.map(|Json(p)| p).unwrap_or_default();
+    let clear_existing = req.clear_existing;
+    let source_dir_str = req.source_dir.unwrap_or_default().trim().to_string();
+
+    let target_dir = if !source_dir_str.is_empty() {
+        PathBuf::from(&source_dir_str)
+    } else if state.data_dir.exists() {
+        state.data_dir.clone()
+    } else {
+        return Json(ApiResponse::err("請先選擇舊系統目錄！"));
+    };
+
     let db = state.db.clone();
-    let data_dir = state.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || import_legacy_data(&db, &data_dir, clear_existing)).await;
+    let target_dir_clone = target_dir.clone();
+    let res = tokio::task::spawn_blocking(move || import_legacy_data(&db, &target_dir_clone, clear_existing)).await;
     match res {
-        Ok(Ok(msg)) => Json(ApiResponse::ok(format!("舊系統資料匯入成功：{}", msg), msg)),
+        Ok(Ok(msg)) => {
+            if !source_dir_str.is_empty() {
+                let _ = save_setting(&state.db, "legacy_import_dir", &source_dir_str);
+            }
+            Json(ApiResponse::ok(format!("舊系統資料匯入成功：{}", msg), msg))
+        }
         Ok(Err(e)) => Json(ApiResponse::err(format!("匯入失敗: {}", e))),
         Err(e) => Json(ApiResponse::err(format!("匯入工作執行異常: {}", e))),
     }
@@ -1071,47 +1307,10 @@ async fn handle_pick_backup_dir(
     }
 
     let current_dir = resolve_backup_dir(&state).to_string_lossy().to_string();
-
-    #[cfg(windows)]
-    {
-        let res = tokio::task::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let escaped = current_dir.replace('\'', "''");
-            let script = format!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 Add-Type -AssemblyName System.Windows.Forms; \
-                 $f = New-Object System.Windows.Forms.FolderBrowserDialog; \
-                 $f.Description = '請選擇資料庫備份儲存目錄'; \
-                 if (Test-Path '{0}') {{ $f.SelectedPath = '{0}'; }}; \
-                 $f.ShowNewFolderButton = $true; \
-                 if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $f.SelectedPath }}",
-                escaped
-            );
-            std::process::Command::new("powershell")
-                .args(["-NoProfile", "-STA", "-Command", &script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-        })
-        .await;
-
-        match res {
-            Ok(Ok(output)) if output.status.success() => {
-                let picked = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if picked.is_empty() {
-                    Json(ApiResponse::ok("已取消選擇資料夾", None))
-                } else {
-                    Json(ApiResponse::ok("已選擇資料夾", Some(picked)))
-                }
-            }
-            _ => Json(ApiResponse::err("無法開啟系統資料夾選擇視窗，請手動輸入完整目錄路徑。")),
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = current_dir;
-        Json(ApiResponse::err("此平台不支援原生資料夾選擇視窗，請直接輸入路徑。"))
+    match open_native_folder_dialog("請選擇資料庫備份儲存目錄", current_dir, true).await {
+        Ok(None) => Json(ApiResponse::ok("已取消選擇資料夾", None)),
+        Ok(Some(picked)) => Json(ApiResponse::ok("已選擇資料夾", Some(picked))),
+        Err(e) => Json(ApiResponse::err(e)),
     }
 }
 
@@ -2065,9 +2264,9 @@ mod tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
-    async fn test_ping_version_is_0_12() {
+    async fn test_ping_version_is_0_13() {
         let resp = handle_system_ping().await;
-        assert_eq!(resp.0.version, "0.12");
+        assert_eq!(resp.0.version, "0.13");
     }
 
     #[test]

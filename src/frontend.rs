@@ -903,7 +903,7 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
 
         <h3 style="margin-bottom: 0.5rem;">🚀 系統版本與線上自動更新</h3>
         <p id="settings-update-info" style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 0.85rem;">
-          目前版本：<code>v0.12</code>（正在檢查 GitHub Releases 是否有新版...）
+          目前版本：<code>v0.13</code>（正在檢查 GitHub Releases 是否有新版...）
         </p>
         <div style="display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;">
           <button type="button" class="btn btn-outline" onclick="checkForUpdates(true)">🔍 檢查新版</button>
@@ -913,16 +913,25 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
 
         <hr style="margin: 2rem 0; border: none; border-top: 1px solid var(--border);">
 
-        <h3 style="color: var(--danger); margin-bottom: 0.5rem;">🔄 從舊系統重新移轉資料</h3>
+        <h3 style="color: var(--danger); margin-bottom: 0.5rem;">🔄 從舊系統移轉 DBF 資料</h3>
         <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 0.75rem;">
-          讀取本機 <code>data/</code> 目錄下的 DBF01、Dbf02、Dbf03、Liborrow 等舊版 DBF 檔案並匯入。<br>
+          選擇舊版圖書系統所在目錄（系統會自動讀取該目錄或其 <code>data/</code> 子目錄下的 DBF01、Dbf02、Dbf03、Liborrow、Liborrow_his 等舊版 DBF 檔案），無需手動複製檔案至本機 <code>data/</code> 目錄。<br>
           ⏳ <strong>提醒：</strong>若舊版 DBF 檔案（含書籍與歷史借閱紀錄）資料量較大，讀取與移轉可能需要數十秒至數分鐘，執行期間請耐心等待，切勿關閉視窗或重新整理頁面。
         </p>
+        <div style="margin-bottom: 0.85rem;">
+          <label style="font-weight: 600; display: block; margin-bottom: 0.25rem;">舊系統目錄路徑</label>
+          <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+            <input type="text" id="legacy-dir-input" placeholder="例如 C:\舊圖書系統 或 D:\old_lib\data" style="flex: 1; min-width: 240px;" onchange="inspectLegacyDir()">
+            <button type="button" class="btn btn-outline" onclick="pickLegacyDir()">📂 選擇舊系統目錄</button>
+            <button type="button" class="btn btn-outline" onclick="inspectLegacyDir()">🔍 檢查 DBF 檔案</button>
+          </div>
+          <div id="legacy-dir-hint" style="font-size: 0.84rem; color: var(--text-muted); margin-top: 0.4rem;"></div>
+        </div>
         <label style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.85rem; font-size: 0.9rem; cursor: pointer;">
           <input type="checkbox" id="legacy-import-clear-existing" checked style="width: auto; cursor: pointer;">
           <span>移轉前先清除目前已存在的資料（讀者、書籍、借閱紀錄、身分別），避免歷史借閱等資料重複累增</span>
         </label>
-        <button id="btn-legacy-import" class="btn btn-outline" style="color: var(--danger); border-color: var(--danger);" onclick="triggerLegacyImport()">重新讀取 data/ 舊資料庫</button>
+        <button id="btn-legacy-import" class="btn btn-outline" style="color: var(--danger); border-color: var(--danger);" onclick="triggerLegacyImport()">開始讀取舊系統 DBF 並移轉資料</button>
         <div id="legacy-import-status" style="display: none; margin-top: 0.75rem; padding: 0.75rem 1rem; border-radius: 0.375rem; font-size: 0.9rem;"></div>
       </div>
     </section>
@@ -934,7 +943,7 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
       <div style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
         <span style="font-weight: 600; color: #f8fafc;">📚 現代化圖書管理借還系統</span>
         <span style="color: #475569;">|</span>
-        <span>版本：<code style="background: #0f172a; padding: 0.15rem 0.4rem; border-radius: 0.25rem; color: #38bdf8;">0.12</code></span>
+        <span>版本：<code style="background: #0f172a; padding: 0.15rem 0.4rem; border-radius: 0.25rem; color: #38bdf8;">0.13</code></span>
         <span style="color: #475569;">|</span>
         <a id="github-releases-link" href="https://github.com/prolin99/librust/releases" target="_blank" rel="noopener noreferrer" title="前往 GitHub Releases 下載頁面" style="display: inline-flex; align-items: center; gap: 0.35rem; color: #38bdf8; text-decoration: none; font-weight: 500;">
           <svg height="17" width="17" viewBox="0 0 16 16" fill="currentColor" style="display: inline-block; vertical-align: middle;">
@@ -1199,7 +1208,7 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
       if (tabId === 'readers') loadReaders();
       if (tabId === 'roles') loadRoles();
       if (tabId === 'stats') loadStats();
-      if (tabId === 'settings') { loadSettings(); loadBackupStatus(); }
+      if (tabId === 'settings') { loadSettings(); loadBackupStatus(); loadLegacyDirInfo(); }
     }
 
     // Modal 輔助
@@ -3278,13 +3287,107 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
       msgEl.textContent = msg;
     }
 
+    function renderLegacyDirHint(info, fallbackMsg = '', isError = false) {
+      const hintEl = document.getElementById('legacy-dir-hint');
+      if (!hintEl) return;
+      if (info) {
+        if (info.valid) {
+          hintEl.style.color = '#15803d';
+          hintEl.textContent = `✅ ${info.message}`;
+        } else if (info.selected_dir) {
+          hintEl.style.color = '#b91c1c';
+          hintEl.textContent = `⚠️ ${info.message}`;
+        } else {
+          hintEl.style.color = 'var(--text-muted)';
+          hintEl.textContent = info.message || '';
+        }
+      } else {
+        hintEl.style.color = isError ? '#b91c1c' : 'var(--text-muted)';
+        hintEl.textContent = fallbackMsg;
+      }
+    }
+
+    async function loadLegacyDirInfo() {
+      try {
+        const res = await fetch('/api/system/legacy/dir');
+        const data = await res.json();
+        if (data.success && data.data) {
+          const inputEl = document.getElementById('legacy-dir-input');
+          if (inputEl && !inputEl.value.trim() && data.data.selected_dir) {
+            inputEl.value = data.data.selected_dir;
+          }
+          renderLegacyDirHint(data.data);
+        }
+      } catch (e) {
+        console.error('載入舊系統目錄資訊失敗:', e);
+      }
+    }
+
+    async function pickLegacyDir() {
+      const inputEl = document.getElementById('legacy-dir-input');
+      const currentVal = inputEl ? inputEl.value.trim() : '';
+      renderLegacyDirHint(null, '⏳ 正在開啟本機資料夾選擇視窗，請在彈出視窗中選擇舊系統目錄...', false);
+      try {
+        const res = await fetch('/api/system/legacy/pick-dir', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dir: currentVal || null }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          if (data.data) {
+            if (inputEl) inputEl.value = data.data.selected_dir || '';
+            renderLegacyDirHint(data.data);
+          } else {
+            renderLegacyDirHint(null, '');
+          }
+        } else {
+          renderLegacyDirHint(null, `❌ ${data.message || '選擇資料夾失敗'}`, true);
+        }
+      } catch (e) {
+        renderLegacyDirHint(null, '❌ 呼叫資料夾選擇視窗失敗：' + e.message, true);
+      }
+    }
+
+    async function inspectLegacyDir() {
+      const inputEl = document.getElementById('legacy-dir-input');
+      const dirVal = inputEl ? inputEl.value.trim() : '';
+      if (!dirVal) {
+        renderLegacyDirHint(null, '請點擊「選擇舊系統目錄」或輸入完整路徑。', false);
+        return;
+      }
+      renderLegacyDirHint(null, '🔍 正在檢查目錄中的舊版 DBF 檔案...', false);
+      try {
+        const res = await fetch('/api/system/legacy/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dir: dirVal }),
+        });
+        const data = await res.json();
+        if (data.success && data.data) {
+          renderLegacyDirHint(data.data);
+        } else {
+          renderLegacyDirHint(null, `❌ ${data.message || '檢查目錄失敗'}`, true);
+        }
+      } catch (e) {
+        renderLegacyDirHint(null, '❌ 檢查目錄失敗：' + e.message, true);
+      }
+    }
+
     async function triggerLegacyImport() {
+      const dirInput = document.getElementById('legacy-dir-input');
+      const sourceDir = dirInput ? dirInput.value.trim() : '';
+      if (!sourceDir) {
+        alert('請先選擇或輸入舊系統目錄路徑！');
+        return;
+      }
+
       const clearCheckbox = document.getElementById('legacy-import-clear-existing');
       const clearExisting = clearCheckbox ? clearCheckbox.checked : false;
       const modeHint = clearExisting
         ? '【先清除目前所有讀者、書籍、借閱紀錄與身分別，再重新匯入】'
         : '【保留現有資料並覆蓋／附加匯入（注意：歷史借閱紀錄可能會重複累增）】';
-      if (!confirm(`確定要重新讀取 data/ 目錄下的 DBF 舊資料庫嗎？\n\n本次模式：${modeHint}\n\n⏳ 讀取與移轉可能需要數十秒至數分鐘，請耐心等待，期間切勿關閉視窗。`)) return;
+      if (!confirm(`確定要從以下舊系統目錄讀取 DBF 舊資料庫嗎？\n\n來源目錄：${sourceDir}\n本次模式：${modeHint}\n\n⏳ 讀取與移轉可能需要數十秒至數分鐘，請耐心等待，期間切勿關閉視窗。`)) return;
 
       const btn = document.getElementById('btn-legacy-import');
       const statusEl = document.getElementById('legacy-import-status');
@@ -3297,14 +3400,14 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
         statusEl.style.background = '#fef3c7';
         statusEl.style.color = '#92400e';
         statusEl.style.border = '1px solid #f59e0b';
-        statusEl.textContent = '⏳ 正在讀取 data/ 舊版 DBF 檔案並寫入資料庫，資料量較大時可能需要數十秒至數分鐘，請耐心等待，切勿關閉視窗或重新整理頁面...';
+        statusEl.textContent = `⏳ 正在讀取「${sourceDir}」舊版 DBF 檔案並寫入資料庫，資料量較大時可能需要數十秒至數分鐘，請耐心等待，切勿關閉視窗或重新整理頁面...`;
       }
 
       try {
         const res = await fetch('/api/system/import-legacy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ clear_existing: clearExisting }),
+          body: JSON.stringify({ clear_existing: clearExisting, source_dir: sourceDir }),
         });
         const data = await res.json();
         if (statusEl) {
@@ -3334,7 +3437,7 @@ pub const HTML_PAGE: &str = r##"<!DOCTYPE html>
       } finally {
         if (btn) {
           btn.disabled = false;
-          btn.textContent = '重新讀取 data/ 舊資料庫';
+          btn.textContent = '開始讀取舊系統 DBF 並移轉資料';
         }
       }
     }

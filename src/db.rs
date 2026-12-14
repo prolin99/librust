@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, Result};
 use std::sync::{Arc, Mutex};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use chrono::{Local, NaiveDate};
 use crate::models::*;
 use crate::legacy::{read_dbf, format_dbf_date};
@@ -426,16 +426,107 @@ pub fn init_db<P: AsRef<Path>>(path: P) -> Result<DbPool> {
     Ok(Arc::new(Mutex::new(conn)))
 }
 
-pub fn import_legacy_data(
-    db: &DbPool,
-    data_dir: &Path,
-    clear_existing: bool,
-) -> std::result::Result<String, String> {
-    if !data_dir.exists() {
-        return Err(format!("找不到舊系統資料目錄：{}", data_dir.display()));
+pub const LEGACY_DBF_FILES: &[&str] = &[
+    "DBF01.DBF",
+    "Dbf02.DBF",
+    "Dbf03.DBF",
+    "Liborrow.DBF",
+    "Liborrow_his.DBF",
+];
+
+/// 在指定資料夾中尋找目標 DBF 檔案（支援不分大小寫比對）
+pub fn find_dbf_file_in_dir(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let direct = dir.join(target_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.eq_ignore_ascii_case(target_name) {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 掃描目錄中存在哪些舊版系統 DBF 檔案
+fn detect_legacy_dbfs_in_dir(dir: &Path) -> Vec<String> {
+    LEGACY_DBF_FILES
+        .iter()
+        .filter_map(|&expected| {
+            find_dbf_file_in_dir(dir, expected).map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(expected)
+                    .to_string()
+            })
+        })
+        .collect()
+}
+
+/// 解析使用者選擇的舊系統目錄：
+/// 1. 若該目錄本身直接包含 DBF 檔案，直接使用該目錄；
+/// 2. 否則檢查其下方的 `data`（不分大小寫）子目錄是否包含 DBF 檔案；
+/// 回傳 `(實際存放 DBF 的目錄, 偵測到的 DBF 檔名列表)`。
+pub fn resolve_legacy_dbf_dir(selected_dir: &Path) -> std::result::Result<(PathBuf, Vec<String>), String> {
+    if !selected_dir.exists() {
+        return Err(format!("找不到指定的舊系統目錄：{}", selected_dir.display()));
+    }
+    if !selected_dir.is_dir() {
+        return Err(format!("指定的路徑不是資料夾：{}", selected_dir.display()));
     }
 
-    println!("[⏳] 開始讀取舊版 DBF 檔案並寫入資料庫，資料量較大時請耐心等待...");
+    let direct_found = detect_legacy_dbfs_in_dir(selected_dir);
+    if !direct_found.is_empty() {
+        return Ok((selected_dir.to_path_buf(), direct_found));
+    }
+
+    // 檢查 data 子目錄（不分大小寫）
+    let mut sub_data_dir = None;
+    let direct_data = selected_dir.join("data");
+    if direct_data.is_dir() {
+        sub_data_dir = Some(direct_data);
+    } else if let Ok(entries) = std::fs::read_dir(selected_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.eq_ignore_ascii_case("data") {
+                        sub_data_dir = Some(path);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(data_sub) = sub_data_dir {
+        let sub_found = detect_legacy_dbfs_in_dir(&data_sub);
+        if !sub_found.is_empty() {
+            return Ok((data_sub, sub_found));
+        }
+    }
+
+    Err(format!(
+        "在指定目錄（{}）或其 data 子目錄中找不到舊版 DBF 檔案（DBF01.DBF、Dbf02.DBF、Dbf03.DBF、Liborrow.DBF、Liborrow_his.DBF）",
+        selected_dir.display()
+    ))
+}
+
+pub fn import_legacy_data(
+    db: &DbPool,
+    selected_dir: &Path,
+    clear_existing: bool,
+) -> std::result::Result<String, String> {
+    let (data_dir, _found_files) = resolve_legacy_dbf_dir(selected_dir)?;
+
+    println!("[⏳] 開始從 {} 讀取舊版 DBF 檔案並寫入資料庫，資料量較大時請耐心等待...", data_dir.display());
     let mut conn = db.lock().unwrap();
     let tx = conn
         .transaction()
@@ -457,8 +548,7 @@ pub fn import_legacy_data(
     }
 
     // 1. 身分別 DBF01.DBF
-    let dbf01_path = data_dir.join("DBF01.DBF");
-    if dbf01_path.exists() {
+    if let Some(dbf01_path) = find_dbf_file_in_dir(&data_dir, "DBF01.DBF") {
         println!("[-] 正在讀取 DBF01.DBF（身分別）...");
         if let Ok(table) = read_dbf(&dbf01_path) {
             let mut count = 0;
@@ -495,8 +585,7 @@ pub fn import_legacy_data(
     }
 
     // 2. 讀者資料 Dbf02.DBF
-    let dbf02_path = data_dir.join("Dbf02.DBF");
-    if dbf02_path.exists() {
+    if let Some(dbf02_path) = find_dbf_file_in_dir(&data_dir, "Dbf02.DBF") {
         println!("[-] 正在讀取 Dbf02.DBF（讀者資料）...");
         if let Ok(table) = read_dbf(&dbf02_path) {
             let mut count = 0;
@@ -528,8 +617,7 @@ pub fn import_legacy_data(
     }
 
     // 3. 書籍資料 Dbf03.DBF
-    let dbf03_path = data_dir.join("Dbf03.DBF");
-    if dbf03_path.exists() {
+    if let Some(dbf03_path) = find_dbf_file_in_dir(&data_dir, "Dbf03.DBF") {
         println!("[-] 正在讀取 Dbf03.DBF（書籍資料，請耐心等待）...");
         if let Ok(table) = read_dbf(&dbf03_path) {
             let mut count = 0;
@@ -561,8 +649,7 @@ pub fn import_legacy_data(
     }
 
     // 4. 目前借出 Liborrow.DBF
-    let liborrow_path = data_dir.join("Liborrow.DBF");
-    if liborrow_path.exists() {
+    if let Some(liborrow_path) = find_dbf_file_in_dir(&data_dir, "Liborrow.DBF") {
         println!("[-] 正在讀取 Liborrow.DBF（目前在借記錄）...");
         if let Ok(table) = read_dbf(&liborrow_path) {
             let mut count = 0;
@@ -599,8 +686,7 @@ pub fn import_legacy_data(
     }
 
     // 5. 歷史借還記錄 Liborrow_his.DBF
-    let his_path = data_dir.join("Liborrow_his.DBF");
-    if his_path.exists() {
+    if let Some(his_path) = find_dbf_file_in_dir(&data_dir, "Liborrow_his.DBF") {
         println!("[-] 正在讀取 Liborrow_his.DBF（歷史借閱記錄，筆數較多請耐心等待）...");
         if let Ok(table) = read_dbf(&his_path) {
             let mut count = 0;
@@ -2964,5 +3050,39 @@ mod tests {
         assert_eq!(get_categories(&pool).unwrap().len(), 10);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_resolve_legacy_dbf_dir() {
+        let base = std::env::temp_dir().join(format!("librust_legacy_dir_test_{}", fastrand::u64(..)));
+        let direct_dir = base.join("direct_dbfs");
+        let root_with_data = base.join("old_system_root");
+        let sub_data = root_with_data.join("data");
+        let empty_dir = base.join("empty_dir");
+
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        std::fs::create_dir_all(&sub_data).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        // 情況 1：直接包含 DBF 檔案
+        std::fs::write(direct_dir.join("DBF01.DBF"), b"").unwrap();
+        std::fs::write(direct_dir.join("Dbf03.DBF"), b"").unwrap();
+        let (resolved1, files1) = resolve_legacy_dbf_dir(&direct_dir).unwrap();
+        assert_eq!(resolved1, direct_dir);
+        assert_eq!(files1.len(), 2);
+
+        // 情況 2：選擇舊系統根目錄，DBF 檔案在 data/ 子目錄下
+        std::fs::write(sub_data.join("Dbf02.DBF"), b"").unwrap();
+        let (resolved2, files2) = resolve_legacy_dbf_dir(&root_with_data).unwrap();
+        assert_eq!(resolved2, sub_data);
+        assert_eq!(files2.len(), 1);
+
+        // 情況 3：空目錄應回傳錯誤
+        assert!(resolve_legacy_dbf_dir(&empty_dir).is_err());
+
+        // 情況 4：不存在的目錄應回傳錯誤
+        assert!(resolve_legacy_dbf_dir(&base.join("non_existent")).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
